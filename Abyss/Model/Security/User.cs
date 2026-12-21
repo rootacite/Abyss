@@ -15,4 +15,5 @@ public class User
     public string PublicKey { get; set; } = "";
     [NotNull]
     public int Privilege  { get; set; }
+    public string? Avatar { get; set; }
 }

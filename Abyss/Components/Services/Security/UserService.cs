@@ -209,10 +209,120 @@ public class UserService
         return u;
     }
 
+    public const int MaxAvatarBytes = 512 * 1024;
+
     public async Task AddUserAsync(User user)
     {
         await _database.InsertAsync(user);
         _logger.LogInformation($"Created user: {user.Username}, Uid: {user.Uuid}, Parent: {user.ParentId}, Privilege: {user.Privilege}");
+    }
+
+    public async Task<string?> GetAvatarAsync(int uid)
+    {
+        if (uid < 1)
+            return null;
+        var u = await _database.Table<User>().Where(x => x.Uuid == uid).FirstOrDefaultAsync();
+        return u == null ? null : (u.Avatar ?? "");
+    }
+
+    public async Task<(bool Ok, string? Error, string Avatar)> SetAvatarAsync(int uid, string? rawBase64)
+    {
+        if (uid < 1)
+            return (false, "Unauthorized", "");
+
+        if (!TryNormalizeAvatarBase64(rawBase64, out var normalized))
+            return (false, "Invalid avatar image (must be PNG/JPEG/WebP/GIF base64, max 512KB)", "");
+
+        var rows = await _database.ExecuteAsync(
+            "UPDATE Users SET Avatar = ? WHERE Uuid = ?",
+            normalized,
+            uid);
+        if (rows <= 0)
+            return (false, "User not found", "");
+
+        _logger.LogInformation("Updated avatar for uid={Uid} (base64Len={Len})", uid, normalized.Length);
+        return (true, null, normalized);
+    }
+
+    public static bool TryNormalizeAvatarBase64(string? raw, out string normalized)
+    {
+        normalized = "";
+        if (string.IsNullOrWhiteSpace(raw))
+            return true;
+
+        var s = raw.Trim();
+        if (s.StartsWith("data:", StringComparison.OrdinalIgnoreCase))
+        {
+            var comma = s.IndexOf(',');
+            if (comma < 0)
+                return false;
+            var header = s[..comma];
+            if (!header.Contains(";base64", StringComparison.OrdinalIgnoreCase))
+                return false;
+            s = s[(comma + 1)..];
+        }
+
+        // Strip ASCII whitespace/newlines before decoding.
+        var compact = new StringBuilder(s.Length);
+        foreach (var ch in s)
+        {
+            if (!char.IsWhiteSpace(ch))
+                compact.Append(ch);
+        }
+        s = compact.ToString();
+        if (s.Length == 0)
+            return true;
+
+        // Quick pre-decode bound check (base64 expands by 4/3).
+        if (s.Length > ((MaxAvatarBytes + 2) / 3) * 4 + 4)
+            return false;
+
+        byte[] bytes;
+        try
+        {
+            bytes = Convert.FromBase64String(s);
+        }
+        catch (FormatException)
+        {
+            return false;
+        }
+
+        if (bytes.Length == 0 || bytes.Length > MaxAvatarBytes)
+            return false;
+
+        if (!IsSupportedImageMagic(bytes))
+            return false;
+
+        normalized = Convert.ToBase64String(bytes);
+        return true;
+    }
+
+    private static bool IsSupportedImageMagic(byte[] b)
+    {
+        // PNG: 89 50 4E 47 0D 0A 1A 0A
+        if (b.Length >= 8 &&
+            b[0] == 0x89 && b[1] == 0x50 && b[2] == 0x4E && b[3] == 0x47 &&
+            b[4] == 0x0D && b[5] == 0x0A && b[6] == 0x1A && b[7] == 0x0A)
+            return true;
+
+        // JPEG: FF D8 FF
+        if (b.Length >= 3 &&
+            b[0] == 0xFF && b[1] == 0xD8 && b[2] == 0xFF)
+            return true;
+
+        // WebP: RIFF....WEBP
+        if (b.Length >= 12 &&
+            b[0] == (byte)'R' && b[1] == (byte)'I' && b[2] == (byte)'F' && b[3] == (byte)'F' &&
+            b[8] == (byte)'W' && b[9] == (byte)'E' && b[10] == (byte)'B' && b[11] == (byte)'P')
+            return true;
+
+        // GIF: GIF87a or GIF89a
+        if (b.Length >= 6 &&
+            b[0] == (byte)'G' && b[1] == (byte)'I' && b[2] == (byte)'F' && b[3] == (byte)'8' &&
+            (b[4] == (byte)'7' || b[4] == (byte)'9') && b[5] == (byte)'a')
+            return true;
+
+        return false;
     }
     
     public static Key GenerateKeyPair()

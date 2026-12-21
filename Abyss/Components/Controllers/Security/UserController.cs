@@ -16,6 +16,48 @@ namespace Abyss.Components.Controllers.Security;
 [EnableRateLimiting("Fixed")]
 public class UserController(UserService userService) : BaseController
 {
+    private bool TryValidateSession(out int uid)
+    {
+        uid = -1;
+        var token = Request.Cookies["token"];
+        if (string.IsNullOrEmpty(token))
+            return false;
+        uid = userService.Validate(token, Ip);
+        return uid >= 1;
+    }
+
+    [HttpGet("me/avatar")]
+    [DisableRateLimiting]
+    public async Task<IActionResult> GetMyAvatar()
+    {
+        if (!TryValidateSession(out var uid))
+            return Unauthorized(new { message = "Unauthorized" });
+
+        var avatar = await userService.GetAvatarAsync(uid);
+        if (avatar == null)
+            return _404;
+
+        return Ok(new AvatarPayload { Avatar = avatar });
+    }
+
+    [HttpPost("me/avatar")]
+    [DisableRateLimiting]
+    public async Task<IActionResult> SetMyAvatar([FromBody] AvatarPayload? payload)
+    {
+        if (!TryValidateSession(out var uid))
+            return Unauthorized(new { message = "Unauthorized" });
+
+        var (ok, error, saved) = await userService.SetAvatarAsync(uid, payload?.Avatar);
+        if (!ok)
+        {
+            if (error == "User not found")
+                return _404;
+            return BadRequest(new { message = error ?? "Invalid avatar" });
+        }
+
+        return Ok(new AvatarPayload { Avatar = saved });
+    }
+
     [HttpGet("{user}/announce")]
     public async Task<IActionResult> GetAnnounce(int user)
     {
