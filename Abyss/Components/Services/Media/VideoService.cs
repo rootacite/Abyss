@@ -28,12 +28,49 @@ public class VideoService(ResourceService rs, ConfigureService config)
         return null;
     }
 
+    public static string? ComputeFileVersion(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return null;
+        try
+        {
+            var fi = new FileInfo(path);
+            if (!fi.Exists) return null;
+            return $"{new DateTimeOffset(fi.LastWriteTimeUtc).ToUnixTimeMilliseconds():x}-{fi.Length:x}";
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static Video? ParseVideoWithCoverVersion(string summaryPath, string? json)
+    {
+        if (json == null) return null;
+        var video = JsonConvert.DeserializeObject<Video>(json);
+        if (video == null) return null;
+        var dir = Path.GetDirectoryName(summaryPath);
+        if (!string.IsNullOrEmpty(dir))
+        {
+            video.CoverVersion = ComputeFileVersion(Path.Combine(dir, "cover.jpg"));
+        }
+        return video;
+    }
+
     public async Task<string?> QueryVideo(string klass, string id, string token, string ip)
     {
         var d = Helpers.SafePathCombine(VideoFolder, [klass, id, "summary.json"]);
-        if(d != null)
-            return await rs.GetString(d, token, ip);
-        return null;
+        if (d == null) return null;
+        var raw = await rs.GetString(d, token, ip);
+        if (raw == null) return null;
+        try
+        {
+            var video = ParseVideoWithCoverVersion(d, raw);
+            return video != null ? JsonConvert.SerializeObject(video) : raw;
+        }
+        catch
+        {
+            return raw;
+        }
     }
 
     public async Task<Video?[]> QueryBulk(string klass, string[] id, string token, string ip)
@@ -43,7 +80,7 @@ public class VideoService(ResourceService rs, ConfigureService config)
             return [];
 
         var sm = await rs.GetAllString(db!, token, ip);
-        return sm.Select(x => x.Value == null ? null : JsonConvert.DeserializeObject<Video>(x.Value)).ToArray();
+        return sm.Select(x => ParseVideoWithCoverVersion(x.Key, x.Value)).ToArray();
     }
 
     public async Task<PhysicalFileResult?> Cover(string klass, string id, string token, string ip)
@@ -126,7 +163,7 @@ public class VideoService(ResourceService rs, ConfigureService config)
         if (folder == null)
             return null;
         
-        var allowedExt = new[] { ".mp4", ".mkv", ".webm", ".mov", ".ogg" };
+        var allowedExt = new[] { ".mp4", ".mkv", ".webm", ".mov", ".ogg", ".ts", ".m2ts" };
         
         string? videoPath = null;
         
@@ -154,6 +191,8 @@ public class VideoService(ResourceService rs, ConfigureService config)
                 ".webm" => "video/webm",
                 ".mov" => "video/quicktime",
                 ".ogg" => "video/ogg",
+                ".ts" => "video/mp2t",
+                ".m2ts" => "video/mp2t",
                 _ => "application/octet-stream",
             };
         }

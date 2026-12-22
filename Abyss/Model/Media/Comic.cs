@@ -18,4 +18,7 @@ public class Comic
     public List<string> Tags { get; set; } = new();
     [JsonProperty("list")]
     public List<string> List { get; set; } = new();
+
+    [JsonProperty("cover_version", NullValueHandling = NullValueHandling.Ignore)]
+    public string? CoverVersion { get; set; }
 }

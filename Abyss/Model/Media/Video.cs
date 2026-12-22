@@ -24,4 +24,7 @@ public class Video
     
     [JsonProperty("group")]
     public string? Group { get; set; }
+
+    [JsonProperty("cover_version", NullValueHandling = NullValueHandling.Ignore)]
+    public string? CoverVersion { get; set; }
 }

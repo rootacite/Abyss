@@ -25,80 +25,100 @@ public class AbyssService(ILogger<AbyssService> logger, ConfigureService config,
 
     private async Task UpStreamTunnelAsync(AbyssStream client, NetworkStream upstream, CancellationToken token)
     {
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(token);
+        var ct = linked.Token;
+
         var tunnelUp = Task.Run(async () =>
         {
-            byte[] buffer = new byte[4096];
-            while (!token.IsCancellationRequested)
+            byte[] buffer = new byte[64 * 1024];
+            while (!ct.IsCancellationRequested)
             {
-                int bytesRead = await client.ReadAsync(buffer, 0, buffer.Length, token);
-                if (bytesRead == 0) 
+                int bytesRead = await client.ReadAsync(buffer, 0, buffer.Length, ct);
+                if (bytesRead == 0)
                     break;
-                await upstream.WriteAsync(buffer, 0, bytesRead, token);
+                await upstream.WriteAsync(buffer, 0, bytesRead, ct);
             }
-        });
-        
+        }, ct);
+
         var tunnelDown = Task.Run(async () =>
         {
-            byte[] buffer = new byte[4096];
-            while (!token.IsCancellationRequested)
+            byte[] buffer = new byte[64 * 1024];
+            while (!ct.IsCancellationRequested)
             {
-                int bytesRead = await upstream.ReadAsync(buffer, 0, buffer.Length, token);
-                if (bytesRead == 0) 
+                int bytesRead = await upstream.ReadAsync(buffer, 0, buffer.Length, ct);
+                if (bytesRead == 0)
                     break;
-                
-                await client.WriteAsync(buffer, 0, bytesRead, token);
+                await client.WriteAsync(buffer, 0, bytesRead, ct);
             }
-        });
+        }, ct);
 
         await Task.WhenAny(tunnelUp, tunnelDown);
+        linked.Cancel();
+        try
+        {
+            await Task.WhenAll(tunnelUp, tunnelDown);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (IOException)
+        {
+        }
     }
 
-private async Task ClientHandlerAsync(TcpClient client, CancellationToken cancellationToken)
+    private static int ResolveTargetPort(string method, string target, Dictionary<string, string> headers)
+    {
+        if (string.Equals(method, "CONNECT", StringComparison.OrdinalIgnoreCase))
+        {
+            if (Uri.TryCreate("http://" + target, UriKind.Absolute, out var connectUri) && connectUri.Port > 0)
+                return connectUri.Port;
+            var idx = target.LastIndexOf(':');
+            if (idx > 0 && int.TryParse(target[(idx + 1)..], out var p))
+                return p;
+            return 443;
+        }
+
+        if (Uri.TryCreate(target, UriKind.Absolute, out var uri))
+        {
+            if (uri.Port > 0) return uri.Port;
+            return uri.Scheme.Equals("https", StringComparison.OrdinalIgnoreCase) ? 443 : 80;
+        }
+
+        if (headers.TryGetValue("Host", out var host))
+        {
+            var h = host.Trim();
+            if (h.StartsWith('['))
+            {
+                var end = h.IndexOf(']');
+                if (end > 0 && end + 1 < h.Length && h[end + 1] == ':' &&
+                    int.TryParse(h[(end + 2)..], out var p))
+                    return p;
+            }
+            else
+            {
+                var idx = h.LastIndexOf(':');
+                if (idx > 0 && int.TryParse(h[(idx + 1)..], out var p))
+                    return p;
+            }
+        }
+
+        return 80;
+    }
+
+    private async Task ClientHandlerAsync(TcpClient client, CancellationToken cancellationToken)
     {
         try
         {
             using var stream = await client.GetAbyssStreamAsync(ct: cancellationToken, us: user);
 
-            // 1. Keep the raw string to forward later for non-CONNECT methods
-            string rawRequest = await HttpReader.ReadHttpMessageAsync(stream, cancellationToken);
-            if (string.IsNullOrWhiteSpace(rawRequest)) return;
+            // 1. Read only the HTTP request head; the body (possibly large binary) remains on the stream.
+            var head = await HttpReader.ReadHeadersAsync(stream, cancellationToken);
+            if (head == null) return;
 
-            var request = HttpHelper.Parse(rawRequest);
             string targetHost = "localhost";
-            int targetPort;
-            string requestUri = request.RequestUri?.ToString() ?? "";
+            int targetPort = ResolveTargetPort(head.Method, head.Target, head.Headers);
 
-            // 2. Correctly parse Host and Port based on HTTP Proxy standards
-            if (request.Method == "CONNECT")
-            {
-                // CONNECT uses the Authority form (e.g., example.com:443)
-                var parts = requestUri.Split(':');
-                targetPort = parts.Length > 1 ? int.Parse(parts[1]) : 443; // 443 is default for HTTPS
-            }
-            else
-            {
-                // GET/POST usually use the Absolute form in proxy requests (e.g., http://example.com/path)
-                if (Uri.TryCreate(requestUri, UriKind.Absolute, out Uri? uri))
-                {
-                    targetPort = uri.Port > 0 ? uri.Port : 80;
-                }
-                else
-                {
-                    // Fallback: Extract from Host header if RequestUri is just a path (e.g., /path)
-                    var hostMatch = System.Text.RegularExpressions.Regex.Match(rawRequest, @"(?im)^Host:\s*([^\r\n]+)");
-                    if (hostMatch.Success)
-                    {
-                        var parts = hostMatch.Groups[1].Value.Trim().Split(':');
-                        targetPort = parts.Length > 1 ? int.Parse(parts[1]) : 80;
-                    }
-                    else
-                    {
-                        throw new Exception("Unable to determine target host from request.");
-                    }
-                }
-            }
-
-            // 3. Connect to the upstream server
+            // 2. Connect to the upstream server
             using TcpClient upClient = new TcpClient();
             await upClient.ConnectAsync(targetHost, targetPort, cancellationToken);
 
@@ -118,8 +138,8 @@ private async Task ClientHandlerAsync(TcpClient client, CancellationToken cancel
 
             var upstream = upClient.GetStream();
 
-            // 4. Handle proxy transmission methodology
-            if (request.Method == "CONNECT")
+            // 3. Handle proxy transmission methodology
+            if (head.Method == "CONNECT")
             {
                 // For HTTPS (CONNECT), we must tell the client the tunnel is established
                 var response = HttpHelper.BuildHttpResponse(
@@ -131,15 +151,18 @@ private async Task ClientHandlerAsync(TcpClient client, CancellationToken cancel
                         ["Connection"] = "keep-alive"
                     });
                 await stream.WriteAsync(Encoding.UTF8.GetBytes(response), cancellationToken);
+                if (head.LeftoverBytes.Length > 0)
+                    await upstream.WriteAsync(head.LeftoverBytes, 0, head.LeftoverBytes.Length, cancellationToken);
             }
             else
             {
-                // For HTTP (GET/POST), we must forward the initial HTTP request we already consumed
-                byte[] initialRequestBytes = Encoding.UTF8.GetBytes(rawRequest);
-                await upstream.WriteAsync(initialRequestBytes, 0, initialRequestBytes.Length, cancellationToken);
+                // Forward the exact raw header bytes and any already-read body bytes untouched.
+                await upstream.WriteAsync(head.RawHeaderBytes, 0, head.RawHeaderBytes.Length, cancellationToken);
+                if (head.LeftoverBytes.Length > 0)
+                    await upstream.WriteAsync(head.LeftoverBytes, 0, head.LeftoverBytes.Length, cancellationToken);
             }
 
-            // 5. Pipe the streams for subsequent data (HTTP Keep-Alive or HTTPS encrypted frames)
+            // 4. Pipe the streams for subsequent data (HTTP Keep-Alive or HTTPS encrypted frames)
             logger.LogInformation($"Tunnel for {client.Client.RemoteEndPoint} and upstream {targetHost}:{targetPort} created");
             await UpStreamTunnelAsync(stream, upstream, cancellationToken);
             logger.LogInformation($"Tunnel for {client.Client.RemoteEndPoint} and upstream {targetHost}:{targetPort} will be release");
@@ -196,7 +219,7 @@ private async Task ClientHandlerAsync(TcpClient client, CancellationToken cancel
         {
             try
             {
-                var listener = new TcpListener(address, 4096);
+                var listener = new TcpListener(address, config.TunnelPort);
                 if (address.AddressFamily == AddressFamily.InterNetworkV6)
                     listener.Server.DualMode = false;
                 listener.Start();

@@ -38,8 +38,8 @@ public class Program
         builder.Services.AddSingleton<ResourceDatabaseService>();
         builder.Services.AddSingleton<UserService>();
         builder.Services.AddSingleton<ResourceService>();
-        builder.Services.AddSingleton<TaskController>();
         builder.Services.AddSingleton<TaskService>();
+        builder.Services.AddHostedService(sp => sp.GetRequiredService<TaskService>());
         builder.Services.AddSingleton<IndexService>();
         builder.Services.AddSingleton<VideoService>();
         builder.Services.AddSingleton<ComicService>();

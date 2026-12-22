@@ -255,7 +255,7 @@ namespace Abyss.Components.Tools
             await ReadExactFromBaseAsync(header, 0, 4, cancellationToken).ConfigureAwait(false);
 
             var payloadLen = (int)BinaryPrimitives.ReadUInt32BigEndian(header);
-            if (payloadLen > MaxPlaintextFrame) throw new InvalidDataException("payload too big");
+            if (payloadLen > MaxPlaintextFrame + AeadTagLen) throw new InvalidDataException("payload too big");
             if (payloadLen < AeadTagLen) throw new InvalidDataException("payload too small");
 
             // NSec expects the ciphertext and MAC combined, which matches the payload format natively.

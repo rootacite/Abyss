@@ -19,12 +19,36 @@ public class ComicService(ResourceService rs, ConfigureService config)
             .Where(x => Regex.Match(x, @"^-?\d+$").Success)
             .ToArray();
 
+    private static Comic? ParseComicWithCoverVersion(string summaryPath, string? json)
+    {
+        if (json == null) return null;
+        var comic = JsonConvert.DeserializeObject<Comic>(json);
+        if (comic == null) return null;
+        var dir = Path.GetDirectoryName(summaryPath);
+        var coverName = !string.IsNullOrEmpty(comic.Cover) ? comic.Cover : comic.List.FirstOrDefault();
+        if (!string.IsNullOrEmpty(dir) && !string.IsNullOrEmpty(coverName))
+        {
+            var coverPath = Helpers.SafePathCombine(dir, coverName);
+            comic.CoverVersion = VideoService.ComputeFileVersion(coverPath);
+        }
+        return comic;
+    }
+
     public async Task<string?> Query(string id, string token, string ip)
     {
         var d = Helpers.SafePathCombine(ImageFolder, [id, "summary.json"]);
-        if(d != null)
-            return await rs.GetString(d, token, ip);
-        return null;
+        if (d == null) return null;
+        var raw = await rs.GetString(d, token, ip);
+        if (raw == null) return null;
+        try
+        {
+            var comic = ParseComicWithCoverVersion(d, raw);
+            return comic != null ? JsonConvert.SerializeObject(comic) : raw;
+        }
+        catch
+        {
+            return raw;
+        }
     }
 
     public async Task<Comic?[]> QueryBulk(string token, string[] id, string ip)
@@ -34,7 +58,7 @@ public class ComicService(ResourceService rs, ConfigureService config)
             return [];
         
         var sm = await rs.GetAllString(db!, token, ip);
-        return sm.Select(x => x.Value == null ? null : JsonConvert.DeserializeObject<Comic>(x.Value)).ToArray();
+        return sm.Select(x => ParseComicWithCoverVersion(x.Key, x.Value)).ToArray();
     }
 
     public async Task<bool> Bookmark(string id, string token, Bookmark bookmark, string ip)

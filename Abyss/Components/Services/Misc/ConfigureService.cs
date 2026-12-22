@@ -13,10 +13,12 @@ public class ConfigureService
     public string Urls { get; set; } = DefaultUrls;
     public string Discover { get; set; } = "";
     public string PublicUrl { get; set; } = "";
+    public int TunnelPort { get; set; } = 4096;
     public string Version { get; } = "Alpha v0.1";
     public string UserDatabase { get; set; } = "user.db";
     public string RaDatabase { get; set; } = "ra.db";
     public string IndexDatabase { get; set; } = "index.db";
+    public string TaskDatabase { get; set; } = "tasks.db";
 
     public ConfigureService() : this(DefaultPath(), createIfMissing: true)
     {
@@ -123,6 +125,13 @@ public class ConfigureService
                     break;
                 case "public_url":
                     PublicUrl = value;
+                    break;
+                case "tasks_db":
+                    TaskDatabase = value;
+                    break;
+                case "tunnel_port":
+                    if (int.TryParse(value, out var tp) && tp > 0 && tp <= 65535)
+                        TunnelPort = tp;
                     break;
             }
         }

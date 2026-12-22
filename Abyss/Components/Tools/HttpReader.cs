@@ -19,7 +19,107 @@ namespace Abyss.Components.Tools
         /// Read a full HTTP message (headers + body) from a NetworkStream and return as a string.
         /// This method enforces size limits and parses chunked encoding correctly.
         /// </summary>
-        public static async Task<string> ReadHttpMessageAsync(AbyssStream stream, CancellationToken cancellationToken)
+        public sealed class HttpRequestHead
+    {
+        public byte[] RawHeaderBytes { get; init; } = Array.Empty<byte>();
+        public byte[] LeftoverBytes { get; init; } = Array.Empty<byte>();
+        public string Method { get; init; } = "";
+        public string Target { get; init; } = "";
+        public string HttpVersion { get; init; } = "";
+        public Dictionary<string, string> Headers { get; init; } = new(StringComparer.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// Read only the HTTP request line and headers as raw bytes. Any bytes already read beyond
+    /// the header terminator are returned separately so the caller can forward them verbatim.
+    /// This avoids decoding or buffering the request body, allowing arbitrary binary bodies over the tunnel.
+    /// </summary>
+    public static async Task<HttpRequestHead?> ReadHeadersAsync(Stream stream, CancellationToken cancellationToken)
+    {
+        if (stream == null) throw new ArgumentNullException(nameof(stream));
+
+        using var buffer = new MemoryStream();
+        var tmp = new byte[DefaultBufferSize];
+        int headerEndIndex = -1;
+
+        while (headerEndIndex < 0)
+        {
+            int n = await stream.ReadAsync(tmp.AsMemory(0, tmp.Length), cancellationToken).ConfigureAwait(false);
+            if (n == 0)
+            {
+                if (buffer.Length == 0)
+                    return null;
+                throw new IOException("Stream closed before HTTP header was fully read.");
+            }
+
+            buffer.Write(tmp, 0, n);
+            if (buffer.Length > MaxHeaderBytes)
+                throw new InvalidOperationException("HTTP header exceeds maximum allowed size.");
+
+            var bytes = buffer.ToArray();
+            headerEndIndex = IndexOfDoubleCrlf(bytes);
+        }
+
+        var allBytes = buffer.ToArray();
+        var headerLength = headerEndIndex + 4;
+        var rawHeader = new byte[headerLength];
+        Array.Copy(allBytes, 0, rawHeader, 0, headerLength);
+
+        var leftoverLength = allBytes.Length - headerLength;
+        var leftover = leftoverLength > 0 ? new byte[leftoverLength] : Array.Empty<byte>();
+        if (leftoverLength > 0)
+            Array.Copy(allBytes, headerLength, leftover, 0, leftoverLength);
+
+        var headerText = Encoding.ASCII.GetString(rawHeader);
+        var lines = headerText.Split("\r\n", StringSplitOptions.None);
+        if (lines.Length == 0 || string.IsNullOrWhiteSpace(lines[0]))
+            throw new FormatException("Invalid HTTP request: missing request line");
+
+        var requestLine = lines[0].Split(' ', 3, StringSplitOptions.RemoveEmptyEntries);
+        if (requestLine.Length < 3)
+            throw new FormatException("Invalid HTTP request line");
+
+        var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        for (int i = 1; i < lines.Length; i++)
+        {
+            var line = lines[i];
+            if (string.IsNullOrEmpty(line)) break;
+            if (line.Length > MaxLineLength)
+                throw new InvalidOperationException("HTTP header line is too long");
+
+            var colon = line.IndexOf(':');
+            if (colon <= 0)
+                throw new FormatException($"Invalid header format: {line}");
+
+            var name = line.Substring(0, colon).Trim();
+            var value = line.Substring(colon + 1).Trim();
+            if (name.Length == 0)
+                throw new FormatException("Invalid empty header name");
+            headers[name] = value;
+        }
+
+        return new HttpRequestHead
+        {
+            RawHeaderBytes = rawHeader,
+            LeftoverBytes = leftover,
+            Method = requestLine[0].Trim(),
+            Target = requestLine[1].Trim(),
+            HttpVersion = requestLine[2].Trim(),
+            Headers = headers
+        };
+    }
+
+    private static int IndexOfDoubleCrlf(byte[] data, int length)
+    {
+        for (int i = 0; i + 3 < length; i++)
+        {
+            if (data[i] == 13 && data[i + 1] == 10 && data[i + 2] == 13 && data[i + 3] == 10)
+                return i;
+        }
+        return -1;
+    }
+
+    public static async Task<string> ReadHttpMessageAsync(AbyssStream stream, CancellationToken cancellationToken)
         {
             if (stream == null) throw new ArgumentNullException(nameof(stream));
             if (!stream.CanRead) throw new ArgumentException("Stream is not readable", nameof(stream));

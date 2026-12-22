@@ -3,6 +3,7 @@ import os
 import sys
 import subprocess
 import shutil
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 ALLOWED_VIDEO_EXTS = [".mp4", ".mkv", ".webm", ".mov", ".ogg", ".ts", ".m2ts"]
@@ -51,23 +52,32 @@ def create_thumbnails(video_path, gallery_path, num_thumbnails=10):
         return
 
     interval = duration / (num_thumbnails + 1)
+    print(f"Generating {num_thumbnails} thumbnails for {video_path.name} (parallel)...")
 
-    print(f"Generating {num_thumbnails} thumbnails for {video_path.name}...")
-
-    for i in range(num_thumbnails):
+    def extract_one(i):
         timestamp = (i + 1) * interval
         output_thumbnail_path = gallery_path / f"{i}.jpg"
-
         ffmpeg_cmd = [
-            'ffmpeg', '-ss', str(timestamp), '-i', str(video_path),
-            '-vframes', '1', '-q:v', '2', str(output_thumbnail_path), '-y'
+            'ffmpeg', '-hide_banner', '-loglevel', 'error',
+            '-threads', '1', '-ss', str(timestamp), '-i', str(video_path),
+            '-vframes', '1', '-pix_fmt', 'yuvj420p', '-q:v', '2',
+            str(output_thumbnail_path), '-y'
         ]
-
         try:
             subprocess.run(ffmpeg_cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            print(f"  Extracted thumbnail {i}.jpg")
+            return i, None
         except subprocess.CalledProcessError as e:
-            print(f"  Error extracting thumbnail {i}.jpg: {e}")
+            return i, e
+
+    workers = max(1, min(4, os.cpu_count() or 1, num_thumbnails))
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        futures = [executor.submit(extract_one, i) for i in range(num_thumbnails)]
+        for future in as_completed(futures):
+            i, error = future.result()
+            if error is None:
+                print(f"  Extracted thumbnail {i}.jpg")
+            else:
+                print(f"  Error extracting thumbnail {i}.jpg: {error}")
 
 def create_cover(video_path, output_path, time_percent):
     """
@@ -98,7 +108,7 @@ def create_cover(video_path, output_path, time_percent):
 
     ffmpeg_cmd = [
         'ffmpeg', '-ss', str(timestamp), '-i', str(video_path),
-        '-vframes', '1', str(output_path), '-y'
+        '-vframes', '1', '-pix_fmt', 'yuvj420p', str(output_path), '-y'
     ]
 
     print(f"Creating cover image from video at {timestamp:.2f} seconds...")
